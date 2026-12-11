@@ -25,6 +25,14 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 
 ---
 
+## See it run
+
+[![Ultron answering a spoken question on a Windows desktop](assets/ultron-demo-poster.png)](assets/ultron-demo.mp4)
+
+46 seconds, recorded on the laptop that runs it: the window that opens is opened
+by Ultron's own desktop tool, and the numbers in the answers (time, RAM, weather)
+came back from the real machine and the real weather service. Sound on.
+
 ## What this build changes
 
 This repo is my working build of Open Ultron (see [Credit](#credit) below) on a

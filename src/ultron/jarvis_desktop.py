@@ -311,6 +311,7 @@ class Mouth:
 
     def say(self, text: str) -> None:
         if re.search(r"[a-z0-9]", text, re.I):
+            log.info("Said: %s", text[:300])
             self.q.put((self.gen, text))
 
     def stop(self) -> None:
