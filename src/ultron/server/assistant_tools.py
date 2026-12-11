@@ -93,7 +93,9 @@ TOOLS = [
     _fn("recall", "List everything the user asked you to remember."),
     _fn(
         "set_reminder",
-        "Set a reminder/alarm. Give 'at' as local 'YYYY-MM-DD HH:MM' OR 'in_minutes'.",
+        "Set a reminder/alarm. For a clock time ('at 7 pm', 'tomorrow 9:30') pass 'at' as "
+        "local 'HH:MM' or 'YYYY-MM-DD HH:MM' in 24-hour form (7 pm = '19:00'); use "
+        "'in_minutes' only for relative times ('in 20 minutes').",
         {"text": _S, "at": _S, "in_minutes": _I},
         ["text"],
     ),
@@ -210,6 +212,36 @@ def pop_events() -> list[dict[str, Any]]:
     while _EVENTS:
         out.append(_EVENTS.popleft())
     return out
+
+
+def _clock_in(said: str) -> datetime | None:
+    """A clock time in the user's own words ('7 pm', '19:00', 'tomorrow 9:30').
+
+    A small model often converts that to a wrong ``in_minutes``; the words the
+    user actually said win.
+    """
+    text = (said or "").lower()
+    m = re.search(
+        r"\b(?:at|by|around)?\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b", text
+    ) or re.search(r"\b(\d{1,2}):(\d{2})\b", text)
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2) or 0)
+    suffix = (m.group(3) or "").replace(".", "") if m.lastindex and m.lastindex >= 3 else ""
+    if suffix == "pm" and hour < 12:
+        hour += 12
+    if suffix == "am" and hour == 12:
+        hour = 0
+    if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+        return None
+    when = datetime.combine(date.today(), datetime.min.time()).replace(
+        hour=hour, minute=minute
+    )
+    if "tomorrow" in text:
+        when += timedelta(days=1)
+    elif when < datetime.now() - timedelta(minutes=1):
+        when += timedelta(days=1)
+    return when
 
 
 def _parse_when(at: str | None, in_minutes: Any) -> datetime | None:
@@ -606,7 +638,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             said, r"\b(remind|reminder|alarm|wake me|alert me|yaad dila|notify me)\b"
         ):
             return "Only set reminders the user asked for."
-        when = _parse_when(args.get("at"), args.get("in_minutes"))
+        when = _clock_in(said) or _parse_when(args.get("at"), args.get("in_minutes"))
         if not text or when is None:
             return "I need what to remind about and when (local 'YYYY-MM-DD HH:MM' or in_minutes)."
         if when < datetime.now() - timedelta(minutes=1):
@@ -645,9 +677,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         return f"Cancelled {n} reminder(s)." if n else "No matching reminder."
 
     if name == "calendar_events":
+        events = calendar_events(args.get("day"), args.get("days") or 1)
+        if not events:
+            # An empty list let the model guess ("festivals in Chennai…").
+            return f"No events on the calendar for {args.get('day') or 'today'}."
         return _untrusted(
             "the user's calendar (event titles may come from other people)",
-            calendar_events(args.get("day"), args.get("days") or 1),
+            events,
         )
 
     if name == "add_calendar_event":
@@ -800,6 +836,12 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if not _asked(said, r"\b(clipboard|copied|copy|paste)\b"):
             return "Only read the clipboard when the user asks about what they copied."
         text = _clipboard()[:4000]
+        if text and looks_secret(text):
+            # The redactor would blank it anyway; say why instead of "empty".
+            return (
+                "The clipboard holds something that looks like a password, key or code. "
+                "It is hidden from me and from any cloud model, so I can't read it out."
+            )
         return _untrusted("the clipboard", text or "(the clipboard has no text)")
 
     if name == "lock_pc":

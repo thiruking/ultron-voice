@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import difflib
 import json
 import logging
 import os
@@ -57,7 +58,7 @@ _DEFAULTS = {
     "voice": "",  # "" = Ultron voice
     "wake_threshold": 0.5,
     "follow_up_s": 8,
-    "pause_s": 1.1,
+    "pause_s": 0.75,
 }
 _HALLUCINATION = re.compile(
     r"^\W*(thank you|thanks for watching|you|bye|\.+|okay)\W*$", re.I
@@ -66,15 +67,49 @@ _STOP = re.compile(
     r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
 )
 # ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
-_ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
+_ULTRON = (
+    r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alton|elton|"
+    r"alltron|all tron|ul tron|ultro|ulster|ultra on|ultraon|old ron|ultrón)"
+)
 _WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", re.I)
 _WAKE_ANY = re.compile(
     r"\b" + _ULTRON + r"\b", re.I
 )  # detection: "Ultron" anywhere in the burst
-_STT_HINTS = "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, YouTube, Chrome."
+_STT_HINTS = (
+    "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, "
+    "YouTube, Chrome, WhatsApp, Notepad, screenshot, volume, brightness, battery, weather."
+)
+# How long after the voice stops before the mic is trusted again (speaker echo).
+ECHO_TAIL = 0.8
 _VIRTUAL = re.compile(
     r"virtual|oculus|vad|stereo mix|sound mapper|hands-free|cable|voicemeeter", re.I
 )
+
+
+_NOT_THE_NAME = re.compile(
+    r"^(electron|elektron|ultraviolet|ultralight|ultrasound|elton john)$", re.I
+)
+
+
+def _near_wake(token: str) -> bool:
+    """Whisper's misspellings ("Alton", "Ultro", "Ultra") still count as the name."""
+    letters = re.sub(r"[^a-z]", "", token.lower())
+    if len(letters) < 4 or _NOT_THE_NAME.match(letters):
+        return False
+    return any(
+        difflib.SequenceMatcher(None, letters, name).ratio() >= 0.72
+        for name in ("ultron", "ultrons")
+    )
+
+
+def _strip_wake(text: str) -> str:
+    """Remove "Hey Ultron," (or a close misspelling) from the start of a sentence."""
+    out = _WAKE_PREFIX.sub("", text).strip(" ,.-")
+    if out:
+        first, _, rest = out.partition(" ")
+        if _near_wake(first):
+            out = rest.strip(" ,.-")
+    return out
 
 
 # -- settings / environment --------------------------------------------------------
@@ -460,32 +495,135 @@ class Ears:
         self.app = app
         self.restart = threading.Event()
 
-    def _models(self):
+    @staticmethod
+    def fix_mic_level() -> None:
+        """Give the default mic its full input level (see tools/mic_level.ps1).
+
+        Windows keeps a capture level per device, separate from the speaker
+        volume; at 28% every burst reached Whisper as noise and came out as
+        "All right." / "Playtone", so the wake word never landed.
+        """
+        try:
+            script = os.path.join(os.path.dirname(__file__), "tools", "mic_level.ps1")
+            if not os.path.exists(script):
+                return
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script],
+                capture_output=True,
+                text=True,
+                timeout=25,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            log.info("%s", (out.stdout or "").strip() or "mic level unchanged")
+        except Exception:
+            log.warning("Mic level fix skipped", exc_info=True)
+
+    @staticmethod
+    def _models():
         from faster_whisper import WhisperModel
 
         # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
         # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
-        wake = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=2)
+        # CPU threads: 2 was leaving 6 cores idle and the wake check took 1-3 s.
+        cores = os.cpu_count() or 4
+        wake = WhisperModel(
+            "tiny.en", device="cpu", compute_type="int8", cpu_threads=max(2, min(4, cores))
+        )
         stt = WhisperModel(
             os.environ.get("JARVIS_DESKTOP_STT", "base.en"),
             device="cpu",
             compute_type="int8",
+            cpu_threads=max(2, min(6, cores)),
         )
         return wake, stt
 
     @staticmethod
-    def is_wake(wake, audio: np.ndarray) -> bool:
-        segs, _ = wake.transcribe(
-            audio,
-            language="en",
-            beam_size=1,
-            hotwords="Ultron",
-            without_timestamps=True,
+    def _gain(audio: np.ndarray) -> np.ndarray:
+        """Lift a quiet recording to a normal level before Whisper reads it.
+
+        The laptop array delivers soft speech at a peak near 0.02 of full scale,
+        and Whisper transcribes that as empty (or invents a sentence). Bringing
+        it up to about -11 dBFS is the difference between "Wake check: ''" and
+        hearing the name. Always float32 in, same dtype out: an int16 array
+        makes this Whisper build hallucinate.
+        """
+        if not audio.size:
+            return audio
+        peak = float(np.abs(audio).max())
+        if peak <= 0:
+            return audio
+        full = 1.0 if audio.dtype.kind == "f" else 32768.0
+        level = peak / full
+        if level < 0.004 or level >= 0.28:
+            return audio
+        factor = min(0.28 / level, 24.0)
+        return (audio.astype(np.float32) * factor).astype(audio.dtype)
+
+    @staticmethod
+    def wake_text(wake, audio: np.ndarray, stt=None) -> str | None:
+        """What the start of the burst said, when it said the name; else None.
+
+        Only the first 2.4 s is decoded: the name always lands there, and a long
+        command used to cost a full transcription just to spot one word. tiny.en
+        is used first for speed; when it misses, base.en re-reads the same clip,
+        because tiny turns "Ultron" into "Trunk" / "Alina Bona" often.
+        """
+        head = Ears._gain(audio)[: int(SR * 2.4)]
+
+        def read(model) -> tuple[str, float]:
+            """Text plus how likely the clip had no speech at all."""
+            segs, _ = model.transcribe(
+                head,
+                language="en",
+                beam_size=1,
+                hotwords="Ultron",
+                initial_prompt="Ultron, hey Ultron.",
+                without_timestamps=True,
+                condition_on_previous_text=False,
+                vad_filter=False,
+            )
+            segs = list(segs)
+            text = " ".join(seg.text for seg in segs).strip()
+            # Whisper invents sentences on a keyboard click or a fan: "Thank you
+            # for your attention.", "Shit." The model's own no-speech score says so.
+            silent = bool(segs) and min(getattr(s, "no_speech_prob", 0.0) for s in segs) > 0.5
+            return text, silent
+
+        heard, silent = read(wake)
+        if silent and not Ears._is_wake_text(heard):
+            log.info("Wake check: noise (no speech) -> no")
+            return None
+        hit = Ears._is_wake_text(heard)
+        if not hit and stt is not None and heard:
+            second, _ = read(stt)
+            if Ears._is_wake_text(second):
+                log.info("Wake recheck: %r -> WAKE", second[:80])
+                return second
+            heard = heard or second
+        log.info("Wake check: %r -> %s", heard[:80], "WAKE" if hit else "no")
+        return heard if hit else None
+
+    @staticmethod
+    def _is_wake_text(heard: str) -> bool:
+        return bool(_WAKE_ANY.search(heard)) or any(
+            _near_wake(word) for word in heard.split()
         )
-        heard = " ".join(seg.text for seg in segs)
-        hit = bool(_WAKE_ANY.search(heard))
-        log.info("Wake check: %r -> %s", heard.strip()[:80], "WAKE" if hit else "no")
-        return hit
+
+    @staticmethod
+    def is_wake(wake, audio: np.ndarray) -> bool:
+        return Ears.wake_text(wake, audio) is not None
+
+    @staticmethod
+    def _transcribe(stt, audio: np.ndarray) -> str:
+        """Full-accuracy pass for the actual command (beam 5, VAD, the words it expects)."""
+        segs, _ = stt.transcribe(
+            Ears._gain(audio),
+            language="en",
+            beam_size=5,
+            vad_filter=True,
+            initial_prompt=_STT_HINTS,
+        )
+        return " ".join(seg.text for seg in segs).strip()
 
     def run(self) -> None:
         import sounddevice as sd
@@ -522,22 +660,43 @@ class Ears:
         # The 0.4 s before the trigger: the soft start of "Ul-tron" is under the
         # loudness bar, and Whisper hears nothing without it.
         pre: collections.deque = collections.deque(maxlen=5)
+        paused_by = ""
         while not self.restart.is_set():
             chunk = stream.read(CHUNK)[0][:, 0]
-            if not s["listening"] or self.app.hud_listening:
+            # The desktop ear is the wake-word owner and never yields. It used to
+            # pause whenever the HUD page claimed the mic, and a forgotten HUD tab
+            # (or one whose browser mic was blocked) left Ultron deaf for hours.
+            why = "" if s["listening"] else "mic is off"
+            if why:
+                if paused_by != why:
+                    log.info("Ears paused: %s", why)
+                    paused_by = why
                 self.app.set_state("paused")
                 continue
+            if paused_by:
+                log.info("Ears resumed")
+                paused_by = ""
             level = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
+            # Ultron hears itself through the laptop speakers. That echo used to
+            # form a "burst" transcribed as "Wake up" / "Playtone", and a loud
+            # answer even looked like a fresh command. While the voice plays, and
+            # for a moment after, the frames are dropped outright.
+            if mouth.speaking or time.time() - mouth.last_spoke < ECHO_TAIL:
+                pre.clear()
+                self.app.set_state("speaking" if mouth.speaking else "idle")
+                continue
             follow = (
                 not mouth.speaking
                 and time.time() - mouth.last_spoke < s["follow_up_s"]
                 and self.app.conversing
             )
-            # While Ultron talks its own voice reaches the mic, so only a much louder voice counts.
-            loud = level > max(noise * (6 if mouth.speaking else 3), 500)
+            # A quiet laptop mic peaks near 500, so the old 3x bar (plus a high
+            # noise floor) missed "Ultron" said softly. 2.2x / 700: the 100% input
+            # level puts normal speech well above this, while key clicks stay under.
+            loud = level > max(noise * 2.2, 700)
             if follow and loud:
                 self.app.set_state("hearing")
-                self._hear(stream, stt, [*pre, chunk], noise, wake_word=False)
+                self._hear(stream, stt, [*pre, chunk], noise)
                 pre.clear()
             elif loud:
                 frames, quiet, peak = [chunk], 0, level
@@ -561,10 +720,14 @@ class Ears:
                 )
                 frames = [*pre, *frames]
                 pre.clear()
-                if self.is_wake(wake, audio):
+                heard = self.wake_text(wake, audio, stt)
+                if heard:
                     mouth.stop()
                     self.app.set_state("hearing")
-                    self._hear(stream, stt, frames, noise, wake_word=True)
+                    # The burst already ended in silence (quiet >= 0.48 s), so there
+                    # is nothing left to collect: answer straight away instead of
+                    # waiting another pause_s before transcribing.
+                    self._hear(stream, stt, frames, noise, heard=heard, ended=quiet >= 6)
             else:
                 pre.append(chunk)
                 noise = noise * 0.98 + level * 0.02 if not mouth.speaking else noise
@@ -572,43 +735,54 @@ class Ears:
                     "speaking" if mouth.speaking else "follow" if follow else "idle"
                 )
 
-    def _hear(self, stream, stt, frames, noise, wake_word: bool) -> None:
+    def _hear(
+        self,
+        stream,
+        stt,
+        frames,
+        noise,
+        heard: str = "",
+        ended: bool = False,
+    ) -> None:
+        """Collect the rest of the utterance, transcribe once, and hand it to the brain.
+
+        ``heard`` is the tiny-model text when the wake word was already spotted (it is
+        the fallback transcript if base.en returns nothing); ``ended`` says the burst
+        already stopped in silence, so no extra waiting is needed.
+        """
         s = self.app.s
-        start = last_voice = time.time()
-        voiced = bool(frames)
-        while time.time() - start < 20:
-            chunk = stream.read(CHUNK)[0][:, 0]
-            frames.append(chunk)
-            if float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
-                noise * 2.5, 400
-            ):
-                last_voice, voiced = time.time(), True
-            if voiced and time.time() - last_voice > s["pause_s"]:
-                break
-            if not voiced and time.time() - start > 5:
-                self.app.set_state("idle")
-                if wake_word:
-                    self.app.mouth.say("Yes, sir?")
-                    self.app.conversing = True
-                return
+        if not ended:
+            start = last_voice = time.time()
+            voiced = bool(frames)
+            while time.time() - start < 20:
+                chunk = stream.read(CHUNK)[0][:, 0]
+                frames.append(chunk)
+                if float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
+                    noise * 2.5, 400
+                ):
+                    last_voice, voiced = time.time(), True
+                if voiced and time.time() - last_voice > s["pause_s"]:
+                    break
+                if not voiced and time.time() - start > 5:
+                    self.app.set_state("idle")
+                    if heard:
+                        self.app.mouth.say("Yes, sir?")
+                        self.app.conversing = True
+                    return
         audio = np.concatenate(frames).astype(np.float32) / 32768.0
         self.app.set_state("thinking")
         # beam 5 + the words Ultron hears most: as fast as greedy here, fewer mishearings
         # ("bug boundary"). For more accuracy set JARVIS_DESKTOP_STT=small (about 4x slower on CPU).
-        segs, _ = stt.transcribe(
-            audio,
-            language="en",
-            beam_size=5,
-            vad_filter=True,
-            initial_prompt=_STT_HINTS,
-        )
-        text = " ".join(seg.text for seg in segs).strip()
-        text = _WAKE_PREFIX.sub("", text).strip()
+        text = self._transcribe(stt, audio)
+        if not text:
+            text = heard
+        text = _strip_wake(text)
         log.info("Heard: %s", text[:200])
         if not text or _HALLUCINATION.match(text):
-            if wake_word:
-                self.app.mouth.say("Yes, sir?")
+            if heard:  # only the name was said: ask, then listen in follow-up mode
                 self.app.conversing = True
+                self.app.mouth.say("Yes, sir?")
+            self.app.set_state("idle")
             return
         if _STOP.match(text):
             self.app.mouth.stop()
@@ -1040,7 +1214,7 @@ class JarvisApp:
         return pystray.Menu(
             Item("Open Ultron", lambda *_: open_hud(), default=True),
             Item(
-                "Floating widget",
+                "Floating widget (Ctrl+Alt+U)",
                 lambda *_: self.toggle_widget(),
                 checked=lambda _i: self.s.get("widget", True),
             ),
@@ -1068,6 +1242,23 @@ class JarvisApp:
         self.s["widget"] = not self.s.get("widget", True)
         save_settings(self.s)
 
+    def _hotkey(self) -> None:
+        """Ctrl+Alt+U shows/hides the floating orb from anywhere on the desktop."""
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            if not ctypes.windll.user32.RegisterHotKey(None, 1, 0x0003, 0x55):
+                log.warning("Ctrl+Alt+U is already taken; overlay hotkey off")
+                return
+            log.info("Overlay hotkey: Ctrl+Alt+U")
+            msg = wintypes.MSG()
+            while ctypes.windll.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312:  # WM_HOTKEY
+                    self.toggle_widget()
+        except Exception:
+            log.warning("Overlay hotkey could not start", exc_info=True)
+
     def quit(self, icon, _item) -> None:
         self.mouth.stop()
         stop_services()
@@ -1076,8 +1267,10 @@ class JarvisApp:
 
     def _boot(self) -> None:
         self.set_state("starting")
+        Ears.fix_mic_level()
         ensure_services()
         threading.Thread(target=self._events, daemon=True, name="jarvis-events").start()
+        threading.Thread(target=self._hotkey, daemon=True, name="jarvis-hotkey").start()
         threading.Thread(target=self.ears.run, daemon=True, name="jarvis-ears").start()
         self.mouth.say("Ultron online.")
 
@@ -1139,7 +1332,35 @@ if __name__ == "__main__":
             "thank you for the help"
         )
         assert _STOP.match("stop") and not _STOP.match("stop the music")
+        # The name as Whisper misspells it, with and without the leading "hey".
+        assert _near_wake("Alton") and _near_wake("Ultro") and _near_wake("ultra")
+        assert not _near_wake("ultraviolet") and not _near_wake("electron")
+        assert _strip_wake("Ultron, open youtube") == "open youtube"
+        assert _strip_wake("Alton open youtube and search for x") == "open youtube and search for x"
+        assert _strip_wake("Hey Ultron") == ""
         print("mic:", pick_mic(""), list_mics())
         print("desktop checks ok")
+    elif "--mic-test" in sys.argv:
+        # Record from the real mic and show exactly what the ears would hear.
+        import sounddevice as sd
+
+        secs = 5.0
+        for arg in sys.argv:
+            if arg.startswith("--seconds="):
+                secs = float(arg.split("=", 1)[1])
+        wake, stt = Ears._models()
+        print(f"Listening on {sd.query_devices(pick_mic(''))['name']} for {secs:.0f}s...")
+        audio = sd.rec(int(SR * secs), samplerate=SR, channels=1, dtype="int16")
+        sd.wait()
+        audio = audio[:, 0].astype(np.float32) / 32768.0
+        t0 = time.perf_counter()
+        heard = Ears.wake_text(wake, audio)
+        t_wake = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        text = Ears._transcribe(stt, audio)
+        t_stt = time.perf_counter() - t0
+        print(f"wake  {t_wake:4.2f}s  {heard!r}")
+        print(f"stt   {t_stt:4.2f}s  {text!r}")
+        print(f"after stripping the name: {_strip_wake(text)!r}")
     else:
         main()

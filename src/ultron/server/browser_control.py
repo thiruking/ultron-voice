@@ -1,4 +1,4 @@
-"""Jarvis browser control: a visible, separate "Jarvis Edge" (own profile).
+﻿"""Jarvis browser control: a visible, separate "Jarvis Edge" (own profile).
 
 The user signs in to sites once, by hand, in this window; Jarvis reuses those
 sessions but never types passwords (password fields are refused in code) and
@@ -14,14 +14,37 @@ the browser and other threads hand it jobs through a queue.
 
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+logger = logging.getLogger(__name__)
+
 PROFILE_DIR = Path.home() / ".openjarvis" / "jarvis-edge-profile"
+
+
+def _kill_profile_edge() -> None:
+    """Kill only leftover Edge processes that own Ultron's own profile directory."""
+    try:
+        import psutil
+    except Exception:
+        return
+    target = str(PROFILE_DIR).lower()
+    for proc in psutil.process_iter(["name", "cmdline"]):
+        try:
+            if "msedge" not in (proc.info.get("name") or "").lower():
+                continue
+            cmd = " ".join(proc.info.get("cmdline") or []).lower()
+            if target in cmd and "--user-data-dir" in cmd:
+                proc.kill()
+        except Exception:
+            continue
+    time.sleep(1.0)
 
 TOOLS = [
     {
@@ -157,19 +180,7 @@ class _Worker:
             if not hasattr(self, "_pw"):
                 self._pw = sync_playwright().start()
             PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-            self._ctx = self._pw.chromium.launch_persistent_context(
-                str(PROFILE_DIR),
-                channel="msedge",
-                headless=False,
-                no_viewport=True,
-                # Keep Edge's sandbox ON (Playwright disables it by default):
-                # this browser visits untrusted pages.
-                chromium_sandbox=True,
-                # No "Restore pages" bubble after an unclean exit: it's a separate
-                # window that can steal keys meant for the page.
-                args=["--start-maximized", "--hide-crash-restore-bubble"]
-                + (["--auto-open-devtools-for-tabs"] if devtools else []),
-            )
+            self._ctx = self._launch(devtools)
             self._devtools = devtools
             # One clean tab: drop tabs restored from the last session so Jarvis
             # never acts on a tab the user can't see.
@@ -185,6 +196,30 @@ class _Worker:
             pages = self._ctx.pages
             active = self._active = pages[-1] if pages else self._ctx.new_page()
         return active
+
+    def _launch(self, devtools: bool) -> Any:
+        """Launch the Jarvis Edge, freeing a stale instance that locks the profile."""
+        kwargs = dict(
+            channel="msedge",
+            headless=False,
+            no_viewport=True,
+            # Keep Edge's sandbox ON (Playwright disables it by default):
+            # this browser visits untrusted pages.
+            chromium_sandbox=True,
+            # No "Restore pages" bubble after an unclean exit: it's a separate
+            # window that can steal keys meant for the page.
+            args=["--start-maximized", "--hide-crash-restore-bubble"]
+            + (["--auto-open-devtools-for-tabs"] if devtools else []),
+        )
+        try:
+            return self._pw.chromium.launch_persistent_context(str(PROFILE_DIR), **kwargs)
+        except Exception as exc:
+            if "already in use" not in str(exc) and "existing browser session" not in str(exc):
+                raise
+            # A leftover Jarvis Edge (from a crashed call) still owns the profile.
+            # Only that profile's own processes are touched, never the user's Edge.
+            _kill_profile_edge()
+            return self._pw.chromium.launch_persistent_context(str(PROFILE_DIR), **kwargs)
 
     def _loop(self) -> None:
         while True:
@@ -302,6 +337,28 @@ def _locate(page: Any, text: str) -> Any:
     return None
 
 
+def _ultron_named(said: str) -> bool:
+    """Phrases that name Ultron's own Edge window (kept for the reply wording only).
+
+    The user asked for ego every time, so this never changes the backend; it only
+    lets the reply say "Ultron browser" back to them when they said it.
+    """
+    return bool(
+        re.search(r"\bultron(?:'s|s)?\s+browser\b", said or "", re.I)
+    )
+
+
+def _ego(said: str = ""):
+    """The ego lite backend, or None when ego isn't running (Edge as fallback).
+
+    Ego is always preferred; ``said`` is accepted so callers don't change, but the
+    wording never redirects a command away from ego.
+    """
+    from ultron.server import ego_browser
+
+    return ego_browser if ego_browser.available() else None
+
+
 # -- tools ------------------------------------------------------------------------
 
 
@@ -314,13 +371,26 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             return "That isn't a web address I can open."
         if not _named_by_user(host, said):
             return {
-                "confirm": f"I'd like to open {host} in the Ultron browser. Say yes to open it, or cancel.",
+                "confirm": f"I'd like to open {host} in the ego browser. Say yes to open it, or cancel.",
                 "action": "browser_goto",
                 "args": {"url": url},
             }
-        return execute("browser_goto", {"url": url})
+        return execute("browser_goto", {"url": url}, said)
 
     if name == "browser_read":
+        eg = _ego(said)
+        if eg is not None:
+            try:
+                page = eg.read()
+                return {
+                    "page": {
+                        "title": page.get("title", ""),
+                        "url": page.get("url", ""),
+                        "text": re.sub(r"\s+", " ", page.get("text", ""))[:4000],
+                    }
+                }
+            except Exception as exc:
+                return f"I couldn't read the ego browser page: {exc}"
 
         def read(w: _Worker) -> dict[str, Any]:
             page = w._page()
@@ -350,12 +420,12 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             return "What should I click?"
         if _RISKY_CLICK.search(target):
             return {
-                "confirm": f"I'm about to click “{target}” in the Ultron browser. That may buy, send, submit or "
+                "confirm": f"I'm about to click â€œ{target}â€ in the Ultron browser. That may buy, send, submit or "
                 "change something. Say yes to click it, or cancel.",
                 "action": "browser_click",
                 "args": {"text": target},
             }
-        return execute("browser_click", {"text": target})
+        return execute("browser_click", {"text": target}, said)
 
     if name == "browser_type":
         field, text = (
@@ -364,6 +434,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         )
         if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
             return "I don't type passwords, PINs, codes or card numbers. Please type that yourself in the Ultron browser."
+
+        eg = _ego(said)
+        if eg is not None:
+            try:
+                return eg.fill(field, text, bool(args.get("press_enter")))
+            except Exception as exc:
+                return f"I couldn't type in the ego browser: {exc}"
 
         def type_(w: _Worker) -> str:
             page = w._page()
@@ -406,6 +483,12 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             "arrowleft": "ArrowLeft",
             "arrowright": "ArrowRight",
         }.get(key, key.capitalize())
+        eg = _ego(said)
+        if eg is not None:
+            try:
+                return eg.press(canon)
+            except Exception as exc:
+                return f"I couldn't press {canon} in the ego browser: {exc}"
         return _w().call(
             lambda w: (w._page().keyboard.press(canon), f"Pressed {canon}.")[1]
         )
@@ -416,31 +499,51 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
     return f"Unknown browser tool {name}"
 
 
-def execute(action: str, args: dict[str, Any]) -> str:
+def execute(action: str, args: dict[str, Any], said: str = "") -> str:
+    eg = _ego(said)
     if action == "browser_goto":
+        if eg is not None:
+            try:
+                return eg.goto(args["url"])
+            except Exception as exc:
+                return f"I couldn't open that page in the ego browser: {exc}"
 
         def go(w: _Worker) -> str:
             page = w._page()
-            page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
+            try:
+                page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
+            except Exception as exc:
+                # YouTube and friends abort the top-level request while their own
+                # JS finishes the navigation; the page is still there.
+                if not str(page.url or "").startswith("http"):
+                    raise
+                logger.warning("Browser goto aborted (%s); page is at %s", exc, page.url)
             page.bring_to_front()
             return f"Opened {page.title() or urlparse(args['url']).hostname} in the Ultron browser."
 
         return _w().call(go)
 
     if action == "browser_click":
+        if eg is not None:
+            try:
+                return eg.click(args["text"])
+            except Exception as exc:
+                return f"I couldn't click that in the ego browser: {exc}"
 
         def click(w: _Worker) -> str:
             page = w._page()
             loc = _locate(page, args["text"])
             if loc is None:
-                return f"I couldn't find “{args['text']}” on this page."
+                return f"I couldn't find â€œ{args['text']}â€ on this page."
             loc.click(timeout=10000)
             page.wait_for_load_state("domcontentloaded", timeout=15000)
-            return f"Clicked “{args['text']}”. Now on: {page.title()}."
+            return f"Clicked â€œ{args['text']}â€. Now on: {page.title()}."
 
         return _w().call(click)
 
     if action == "browser_devtools":
+        if eg is not None:
+            return "Developer tools aren't available in the ego browser; I can still read and click the page."
         # Real F12: bring the Jarvis Edge to the front and press F12 at the OS
         # level (instant, keeps the page and its state).
         import time

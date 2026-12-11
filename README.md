@@ -9,7 +9,7 @@
 Say **"Ultron"**. Ask anything. Get a spoken answer in under a second.<br>
 Free cloud models when they're faster, a local model when you're offline, and your data stays on your machine.
 
-[![Stars](https://img.shields.io/github/stars/codeWithNitish01/OpenUltron?style=social)](https://github.com/codeWithNitish01/OpenUltron/stargazers)
+[![Stars](https://img.shields.io/github/stars/thiruking/ultron-voice?style=social)](https://github.com/thiruking/ultron-voice/stargazers)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%E2%80%933.13-blue)](pyproject.toml)
 [![Local-first](https://img.shields.io/badge/local--first-127.0.0.1%20only-red)](#privacy-and-security)
@@ -22,6 +22,35 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 </div>
 
 > **Standing on the shoulders of giants.** Open Ultron is built on **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)**, the local-first personal AI framework by **Jon Saad-Falcon, Avanika Narayan and the team at Stanford's [Hazy Research](https://hazyresearch.stanford.edu/) and [Scaling Intelligence Lab](https://scalingintelligence.stanford.edu/)** ([paper](https://arxiv.org/abs/2605.17172) · [project site](https://openjarvis.stanford.edu/)). All of the agent, memory, skills and eval machinery is theirs. Ultron adds the voice assistant on top. Please go star **[their repo](https://github.com/open-jarvis/OpenJarvis)** too. Full credits [below](#credits-openjarvis).
+
+---
+
+## What this build changes
+
+This repo is my working build of Open Ultron (see [Credit](#credit) below) on a
+Windows 11 laptop. Everything runs on the local machine, with a free Gemini key
+as the cloud brain. The parts I reworked, and why:
+
+| Problem | Cause | Fix in this build |
+|---|---|---|
+| Wake word almost never fired | Windows had the **microphone capture level at 28%**; every burst reached Whisper at ≈ -49 dBFS and came back as *"All right."*, *"Playtone"*, *"Trunk"* | `Ears.fix_mic_level()` sets the default capture endpoint to 100%, off mute, at every boot (`src/ultron/tools/mic_level.ps1`) |
+| Ultron answered itself | Its own TTS echoed off the speakers and was transcribed as a fresh command (*"Wake up"*) | Mic frames are dropped while the voice plays and for 0.8 s after (`ECHO_TAIL`), instead of a loudness comparison a loud answer could pass |
+| Silence produced sentences | Whisper hallucinates on keyboard clicks and fan noise | `no_speech_prob` gate on the wake clip, plus a tiny.en → base.en second pass on the first 2.4 s |
+| The wake word went deaf for hours | An idle HUD tab kept claiming the mic through `/v1/jarvis/events` | The desktop ear owns the wake word and never yields; the HUD only claims while its tab is visible |
+| Reddit-grade latency | Reasoning was routed through OmniRoute and older Gemini models with `reasoning_effort` | Direct call to Google's OpenAI-compatible endpoint, `reasoning_effort` removed, instant local intents widened |
+
+Measured on this machine (`/v1/jarvis/reply/stream`, 15 queries):
+
+| Path | Latency |
+|---|---|
+| Instant intents (time, battery, RAM/CPU, weather, identity) | **0.02 – 0.2 s** |
+| Cloud model, first token | **1.4 s** avg (was 5.6 s) |
+| Wake word detected | **0.55 s** after speech starts |
+| Speech end → spoken reply | **2.1 – 2.7 s** |
+| "Ultron, open YouTube" through the ego browser | **1.6 s** |
+
+The persona also has a configurable name: set `JARVIS_USER` in
+`~/.openjarvis/cloud-keys.env` and Ultron uses it instead of the neutral default.
 
 ---
 
@@ -84,8 +113,8 @@ Everything listens on `127.0.0.1` only. Nothing is reachable from your network.
 ## 1. Install
 
 ```bash
-git clone https://github.com/codeWithNitish01/OpenUltron.git
-cd OpenUltron
+git clone https://github.com/thiruking/ultron-voice.git
+cd ultron-voice
 uv sync --extra desktop --extra voice --extra browser --group desktop-native
 cd frontend && npm install && cd ..
 ```
@@ -290,27 +319,24 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Good first contributions: new wake-word 
 
 **If Ultron is useful to you, a ⭐ helps other people find it.**
 
-[![Star History](https://api.star-history.com/svg?repos=codeWithNitish01/OpenUltron&type=Date)](https://star-history.com/#codeWithNitish01/OpenUltron&Date)
+[![Star History](https://api.star-history.com/svg?repos=thiruking/ultron-voice&type=Date)](https://star-history.com/#thiruking/ultron-voice&Date)
 
 </div>
 
 ---
 
-## Support Ultron
+## Support the upstream project
 
-Ultron is free and always will be. If it saves you time and you'd like to say thanks, you can send a tip in **USDT on the Ethereum network (ERC-20)**:
-
-<div align="center">
-
-<img src="assets/donate-usdt-erc20.png" alt="QR code for the USDT (ERC-20) donation address" width="200">
-
-`0x0FCC9898c5b9a3AC2961a05bAcd983405F3Bc584`
-
-</div>
-
-> **Send only USDT or ETH on the Ethereum network (ERC-20) to this address.** Tokens sent on another network (Tron/TRC-20, BNB Chain/BEP-20, and so on) can't be recovered. A ⭐ is just as welcome.
+Ultron is free and always will be. The original author keeps a tip jar (USDT on
+Ethereum, ERC-20) at
+[codeWithNitish01/OpenUltron](https://github.com/codeWithNitish01/OpenUltron#support-ultron)
+— the credit for this software is his, not mine.
 
 ---
+
+## Credit
+
+This build is a fork of **[Open Ultron](https://github.com/codeWithNitish01/OpenUltron)** by **Nitish ([@codeWithNitish01](https://github.com/codeWithNitish01))** — the desktop orb, wake word, HUD, OmniRoute engine and assistant tools are his work, and the changes here are mine on top of it. Apache 2.0 requires that notice, and it is also just true.
 
 ## Credits: OpenJarvis
 

@@ -16,3 +16,8 @@ Paper: "OpenJarvis: Personal AI, On Personal Devices", arXiv:2605.17172.
 
 Open Ultron is an independent project and is not affiliated with or endorsed
 by the OpenJarvis authors or Stanford University.
+
+Modifications by Thiru (https://github.com/thiruking), 2026: Windows direct-Gemini brain,
+ego lite browser tools, microphone-level repair, wake-word echo guard and
+hallucination filter, configurable assistant name (JARVIS_USER). Published as
+https://github.com/thiruking/ultron-voice under the same Apache License 2.0.

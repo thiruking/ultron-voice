@@ -70,7 +70,7 @@ const DEFAULTS: Settings = {
   creator: '',
   wakeWord: false,
   sensitivity: 3,
-  pauseMs: 1600,
+  pauseMs: 900,
   bargeIn: true,
 };
 
@@ -89,6 +89,8 @@ function loadSettings(): Settings {
     const saved = JSON.parse(localStorage.getItem('jarvis.settings') || '{}');
     // Jarvis -> Ultron: move old saved settings onto Ultron's voice and colour once.
     if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, engine: 'ultron', accent: 'ultron' });
+    // v3: answers felt slow because the mic waited 1.6 s after you stopped talking.
+    if (saved.ultron !== 3) Object.assign(saved, { ultron: 3, pauseMs: 900 });
     return { ...DEFAULTS, ...saved };
   } catch {
     return DEFAULTS;
@@ -423,14 +425,23 @@ export function JarvisPage() {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     r.onerror = (e: any) => {
       console.warn('[jarvis] speech recognition error:', e.error, e.message);
-      if (!['no-speech', 'aborted'].includes(e.error)) {
-        setLog((l) => [...l, { role: 'system', text: `Speech recognition: ${e.error}${e.message ? ` (${e.message})` : ''}` }]);
-      }
-      if (e.error === 'network' && ++netErrRef.current < 3) {
-        retryMs = 1000; // internet blip: retry the browser recognizer first
+      if (['no-speech', 'aborted'].includes(e.error)) return;
+      if (e.error === 'network') {
+        // Cloud recognition needs a round-trip to Microsoft/Google, and this
+        // connection blips now and then. Retry once without noise; if it fails
+        // again, stop looping and use the local Whisper path instead.
+        if (++netErrRef.current < 2) {
+          retryMs = 800;
+          return;
+        }
+        failed = true;
+        setLog((l) => [...l, { role: 'system', text: 'Speech service unreachable — switched to local speech recognition (offline).' }]);
+        setSettings((s) => ({ ...s, ears: 'whisper' }));
+        settingsRef.current = { ...settingsRef.current, ears: 'whisper' };
         return;
       }
-      if (['not-allowed', 'service-not-allowed', 'network', 'language-not-supported'].includes(e.error)) {
+      setLog((l) => [...l, { role: 'system', text: `Speech recognition: ${e.error}${e.message ? ` (${e.message})` : ''}` }]);
+      if (['not-allowed', 'service-not-allowed', 'language-not-supported'].includes(e.error)) {
         failed = true;
         setLog((l) => [...l, { role: 'system', text: `Browser speech recognition unavailable (${e.error}); using local Whisper.` }]);
         setSettings((s) => ({ ...s, ears: 'whisper' }));
@@ -682,9 +693,12 @@ export function JarvisPage() {
 
   // Reminders and the morning brief. While this page is listening it speaks
   // them and the background desktop app keeps its mic off (no double answers).
+  // A hidden tab does not hold the mic: a forgotten background HUD used to keep
+  // claiming listening forever, and the desktop wake word went deaf.
   useEffect(() => {
     const id = setInterval(() => {
-      const listening = streamRef.current ? 1 : 0;
+      const visible = document.visibilityState === 'visible';
+      const listening = streamRef.current && visible ? 1 : 0;
       fetch(`/v1/jarvis/events?client=hud&listening=${listening}`, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {

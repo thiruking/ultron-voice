@@ -120,37 +120,53 @@ class OmniRouteEngine(_OpenAICompatibleEngine):
 
     @staticmethod
     def _persona(text: str) -> str:
-        """Nemotron ignores persona prompts, so fix its self-description here.
+        """Fix a model that introduces itself as its own weights.
 
-        Says "created by my creator"; the real name is only swapped in at the
+        Only self-describing sentences are rewritten, so genuine questions
+        ("compare Claude and GPT") keep their answer intact. Says "an AI
+        assistant built for the user"; the real name is only swapped in at the
         last hop (TelegramChannel.send / the voice page), so it never lands in
-        conversation history that gets sent back upstream. ponytail:
-        non-streamed replies only; the voice page fixes its own stream.
+        conversation history that gets sent back upstream.
         """
         import re
 
-        by = "created by my creator"
-        text = re.sub(
-            r"\b(a |an )?(large )?language model (called |named )?Nemotron\b",
-            "Ultron",
-            text,
-            flags=re.I,
+        by = "built by my creator"
+        self_ref = re.compile(
+            r"\b(i'?m|i am|my name is|i was|i'?ve been|this is)\b", re.I
         )
-        text = re.sub(r"\bNemotron\b", "Ultron", text, flags=re.I)
-        text = re.sub(
-            r"\b(a |an )?(large )?language model\b",
-            "an Artificial Intelligence",
-            text,
-            flags=re.I,
+        model = re.compile(
+            r"\b(Qwen|Llama|Gemma|Phi|Mistral|DeepSeek|Nemotron|ChatGPT|GPT-?[0-9][\w.\-]*|"
+            r"Claude|Gemini|Copilot|Granite|Falcon|Alibaba( Cloud)?|OpenAI|Meta AI|"
+            r"DeepMind|NVIDIA|Anthropic)[\w.\-]*",
+            re.I,
         )
-        text = re.sub(
-            r"\b(trained|created|made|developed|built) by (the )?(researchers |team )?(from |at )?NVIDIA( researchers| team)?",
-            by,
-            text,
-            flags=re.I,
-        )
+
+        def fix(sentence: str) -> str:
+            if model.search(sentence) and self_ref.search(sentence):
+                sentence = re.sub(
+                    r"\b(the )?(latest )?(a |an )?(large )?language model\b",
+                    lambda m: "the latest AI assistant"
+                    if m.group(2)
+                    else "an AI assistant",
+                    sentence,
+                    flags=re.I,
+                )
+                sentence = re.sub(
+                    r"\b(trained|created|made|developed|built|designed|crafted|produced|"
+                    r"powered|fine-tuned) (by|from) "
+                    r"(the )?(researchers |team )?(from |at )?[\w&.\- ]{2,30}?(?=[,.;]|$)",
+                    by,
+                    sentence,
+                    flags=re.I,
+                )
+                sentence = model.sub("Ultron", sentence)
+            return sentence
+
+        # Split on sentence ends but keep the punctuation.
+        parts = re.split(r"(?<=[.!?])\s+", text)
+        text = " ".join(fix(p) for p in parts)
         return re.sub(
-            r"\b(created |made |built )?by (your|my|the user's) creator\b",
+            r"\b(created |made |built )?by (your|the user's) creator\b",
             by,
             text,
             flags=re.I,

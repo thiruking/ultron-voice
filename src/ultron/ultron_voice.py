@@ -10,12 +10,19 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import threading
 
 import numpy as np
 
 VOICE = os.environ.get("ULTRON_VOICE", "en-US-ChristopherNeural")
 PITCH = os.environ.get("ULTRON_PITCH", "-12Hz")
 RATE = os.environ.get("ULTRON_RATE", "-6%")
+
+# Short stock lines ("It's 8:22 PM.", "Opened notepad.") repeat all day and every
+# Edge call costs ~2.5 s, so keep the rendered audio. 32 clips ~ 6 MB.
+_CACHE: dict[tuple[str, str | None], tuple[np.ndarray, int]] = {}
+_CACHE_MAX = 32
+_CACHE_LOCK = threading.Lock()
 
 
 def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
@@ -43,8 +50,46 @@ def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
     return (y / peak * 0.9).astype(np.float32)
 
 
-def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
-    """Text -> (mono float32 audio with the Ultron effect, sample rate). Needs internet (Edge TTS)."""
+_PIPER_PATH = os.environ.get(
+    "ULTRON_PIPER_MODEL",
+    os.path.expanduser(r"~\.openjarvis\piper\en_GB-alan-medium.onnx"),
+)
+_PIPER = None
+_PIPER_LOCK = threading.Lock()
+# "piper" (local, ~0.5 s per sentence) unless the user picked a specific Edge voice.
+_TTS = os.environ.get("ULTRON_TTS", "piper").strip().lower()
+
+
+def _piper_voice():
+    global _PIPER
+    if _PIPER is None:
+        try:
+            from piper_tts import PiperVoice
+        except Exception:  # older package name
+            from piper import PiperVoice
+        _PIPER = PiperVoice.load(_PIPER_PATH)
+    return _PIPER
+
+
+def _synth_piper(text: str) -> tuple[np.ndarray, int]:
+    """Local neural voice: no network, ~0.5 s for a sentence (Edge TTS: ~2.6 s)."""
+    try:
+        from piper_tts import SynthesisConfig
+    except Exception:
+        from piper import SynthesisConfig
+
+    cfg = SynthesisConfig(length_scale=1.03)
+    with _PIPER_LOCK:
+        chunks = list(_piper_voice().synthesize(text, cfg))
+    if not chunks:
+        raise RuntimeError("piper returned no audio")
+    pcm = b"".join(c.audio_int16_bytes for c in chunks)
+    sr = chunks[0].sample_rate
+    audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    return fx(audio, sr), sr
+
+
+def _synth_edge(text: str, voice: str | None) -> tuple[np.ndarray, int]:
     import edge_tts
     import soundfile as sf
 
@@ -59,6 +104,42 @@ def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
 
     data, sr = sf.read(io.BytesIO(asyncio.run(grab())), dtype="float32")
     return fx(data, sr), sr
+
+
+def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
+    """Text -> (mono float32 audio with the Ultron effect, sample rate).
+
+    Piper runs on this PC (free, offline, ~0.5 s); Edge TTS is the fallback and
+    still used when a specific Edge voice was chosen.
+    """
+    key = (text, voice, _TTS)
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    out: tuple[np.ndarray, int] | None = None
+    if _TTS != "edge" and not voice and os.path.exists(_PIPER_PATH):
+        try:
+            out = _synth_piper(text)
+        except Exception:
+            out = None
+    if out is None:
+        out = _synth_edge(text, voice)
+
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.pop(next(iter(_CACHE)))
+        _CACHE[key] = out
+    return out
+
+
+def warm() -> None:
+    """Load the voice model and render the boot line once (cold start: ~2 s)."""
+    try:
+        synth("Ultron online, sir.")
+    except Exception:
+        pass
 
 
 def wav_bytes(
